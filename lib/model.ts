@@ -11,7 +11,9 @@ export interface Row {
   score: number; conviction: number; momentum_tier: string; comparable_count: number;
   farm_cost_usd: number; farm_hours: number; value_per_farmed_usd: number; value_per_farm_hour_usd: number;
   category_heat_band: string; stability_band: string; stability_factor: number; concentration_label: string;
-  winsorized: boolean;
+  winsorized: boolean; category_percentile: number; category_rank: number; farm_score: number;
+  farm_score_band: string; risk_rating: string; risk_inputs: { conviction: number; winsorized: boolean; chain_concentration: number; stability_band: string };
+  conviction_inputs: { base: number; percentile_adjustment: number; risk_adjustment: number; total: number };
   model: { category_multiple: number; momentum_multiplier: number; maturity_multiplier: number;
     breadth_multiplier: number; category_heat_multiplier: number; stability_multiplier: number;
     chain_concentration_penalty: number; effective_chain_count: number; };
@@ -37,17 +39,14 @@ export function parseSnapshot(raw: string | unknown): Snapshot {
   return input as Snapshot;
 }
 
-const median = (values: number[]) => {
-  const sorted = [...values].sort((a, b) => a - b), n = sorted.length;
-  return n ? n % 2 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2 : 0;
-};
+const median = (values: number[]) => { const sorted = [...values].sort((a,b)=>a-b), n=sorted.length; return n ? n%2 ? sorted[(n-1)/2] : (sorted[n/2-1]+sorted[n/2])/2 : 0; };
+const clamp = (value:number, low:number, high:number) => Math.max(low,Math.min(high,value));
 const preferredChains = ['Base','Arbitrum','Solana','Binance','Polygon','Avalanche','Optimism','Ethereum'];
 const exchangeName = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
 const excludedCategories = new Set(['Bridge','Canonical Bridge','Liquid Staking','Liquid Restaking','Restaked BTC','CEX']);
-const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
-const ageInDays = (date: string | null, snapshot: string): number | null => date === null ? null : Math.floor((Date.parse(snapshot + 'T00:00:00Z') - Date.parse(date + 'T00:00:00Z')) / 86400000);
-function primaryChain(protocol: Protocol) { for (const chain of preferredChains) if (protocol.chains.includes(chain)) return chain; return protocol.chains[0] ?? 'the protocol’s supported chain'; }
-const transactionCost = (chain: string) => chain === 'Ethereum' ? 'roughly $8 to $15' : 'cents to about $1';
+const ageInDays = (date:string|null,snapshot:string):number|null => date===null?null:Math.floor((Date.parse(snapshot+'T00:00:00Z')-Date.parse(date+'T00:00:00Z'))/86400000);
+function primaryChain(p:Protocol) { for(const c of preferredChains) if(p.chains.includes(c)) return c; return p.chains[0]??'the protocol’s supported chain'; }
+const transactionCost = (chain:string) => chain==='Ethereum'?'roughly $8 to $15':'cents to about $1';
 
 function makeFarmPlan(protocol: Protocol, age: number | null): string[] {
   const chain = primaryChain(protocol), gas = transactionCost(chain);
@@ -78,163 +77,42 @@ function makeFarmPlan(protocol: Protocol, age: number | null): string[] {
   ];
 }
 
-function shrunkMultiple(samples: number[], global: number) {
-  const count = samples.length;
-  if (!count) return { multiple: global, count: 0 };
-  const trust = count / (count + 3);
-  return { multiple: clamp(global + (median(samples) - global) * trust, .02, 1.5), count };
+function shrunkMultiple(samples:number[],global:number) { const n=samples.length; return {multiple:clamp(global+(median(samples)-global)*n/(n+3),.02,1.5),count:n}; }
+function momentum(change:number|null) { if(change===null)return{factor:1,tier:'Unreported'}; if(change>=0)return{factor:1+.55*(1-Math.exp(-change/32)),tier:change>=20?'Surging':change>=5?'Building':'Steady'}; return{factor:Math.max(.65,1-.28*(1-Math.exp(change/45))),tier:change<=-20?'Fading':'Cooling'}; }
+function heatBand(change:number|null) { if(change===null)return{factor:1,band:'Unrated'}; return change>=12?{factor:1.06,band:'Hot'}:change>=3?{factor:1.03,band:'Warming'}:change<=-12?{factor:.94,band:'Cold'}:change<=-3?{factor:.97,band:'Cooling'}:{factor:1,band:'Neutral'}; }
+function stability(change:number|null) { if(change===null)return{factor:.92,band:'Unobserved'}; const n=Math.abs(change); return n<10?{factor:1,band:'Calm'}:n<25?{factor:.94,band:'Choppy'}:n<50?{factor:.84,band:'Volatile'}:{factor:.70,band:'Turbulent'}; }
+function categoryData(snapshot:Snapshot) {
+  const live=snapshot.protocols.filter(p=>p.mcap_usd!==null&&p.tvl_usd>0), global=median(live.map(p=>p.mcap_usd!/p.tvl_usd));
+  const groups=new Map<string,number[]>(), changes=new Map<string,number[]>();
+  for(const p of snapshot.protocols){const k=p.category??'';if(!groups.has(k))groups.set(k,[]);if(!changes.has(k))changes.set(k,[]);}
+  for(const p of live){const k=p.category??'';groups.get(k)!.push(p.mcap_usd!/p.tvl_usd);if(p.change_7d!==null)changes.get(k)!.push(p.change_7d);}
+  const categories=[...groups].map(([category,samples])=>{const heat=heatBand(median(changes.get(category)??[]));return{category,live_count:samples.length,multiple:+shrunkMultiple(samples,global).multiple.toFixed(4),heat_band:heat.band,heat_multiplier:heat.factor,median_change_7d:median(changes.get(category)??[])};}).sort((a,b)=>b.multiple-a.multiple||(a.category<b.category?-1:1));
+  return{global,groups,changes,categories};
 }
-function momentum(change: number | null) {
-  if (change === null) return { factor: 1, tier: 'Unreported' };
-  if (change >= 0) return { factor: 1 + .55 * (1 - Math.exp(-change / 32)), tier: change >= 20 ? 'Surging' : change >= 5 ? 'Building' : 'Steady' };
-  return { factor: Math.max(.65, 1 - .28 * (1 - Math.exp(change / 45))), tier: change <= -20 ? 'Fading' : 'Cooling' };
-}
-function heatBand(change: number | null) {
-  if (change === null) return { factor: 1, band: 'Unrated' };
-  return change >= 12 ? { factor: 1.06, band: 'Hot' } : change >= 3 ? { factor: 1.03, band: 'Warming' } : change <= -12 ? { factor: .94, band: 'Cold' } : change <= -3 ? { factor: .97, band: 'Cooling' } : { factor: 1, band: 'Neutral' };
-}
-function stability(change: number | null) {
-  if (change === null) return { factor: .92, band: 'Unobserved' };
-  const magnitude = Math.abs(change);
-  if (magnitude < 10) return { factor: 1, band: 'Calm' };
-  if (magnitude < 25) return { factor: .94, band: 'Choppy' };
-  if (magnitude < 50) return { factor: .84, band: 'Volatile' };
-  return { factor: .70, band: 'Turbulent' };
-}
-function categoryData(snapshot: Snapshot) {
-  const live = snapshot.protocols.filter(p => p.mcap_usd !== null && p.tvl_usd > 0);
-  const global = median(live.map(p => p.mcap_usd! / p.tvl_usd));
-  const groups = new Map<string, number[]>(), changes = new Map<string, number[]>();
-  for (const protocol of snapshot.protocols) { const key = protocol.category ?? ''; if (!groups.has(key)) groups.set(key, []); if (!changes.has(key)) changes.set(key, []); }
-  for (const protocol of live) {
-    const key = protocol.category ?? '';
-    groups.get(key)!.push(protocol.mcap_usd! / protocol.tvl_usd);
-    if (protocol.change_7d !== null) changes.get(key)!.push(protocol.change_7d);
-  }
-  const categories = [...groups].map(([category, samples]) => {
-    const heat = heatBand(median(changes.get(category) ?? []));
-    return { category, live_count: samples.length, multiple: +shrunkMultiple(samples, global).multiple.toFixed(4), heat_band: heat.band, heat_multiplier: heat.factor, median_change_7d: median(changes.get(category) ?? []) };
-  }).sort((a, b) => b.multiple - a.multiple || (a.category < b.category ? -1 : 1));
-  return { global, groups, changes, categories };
-}
-function farmCost(protocol: Protocol, steps: string[]) {
-  const chain = primaryChain(protocol), perTx = chain === 'Ethereum' ? 11.5 : .5;
-  let transactions = 0, weekly = 0, fixed = 0;
-  for (const step of steps) {
-    const match = step.match(/Cost: ([^.]+)\./); if (!match) continue;
-    const cost = match[1];
-    if (cost.includes('weekly')) weekly += perTx;
-    else if (cost.includes('only if')) transactions += perTx * .5;
-    else if (cost.startsWith('$')) fixed += Number(cost.slice(1));
-    else transactions += perTx;
-  }
-  return Math.max(1, +(transactions + weekly * 4 + fixed).toFixed(2));
-}
-function farmHours(steps: string[]) {
-  let minutes = 0;
-  for (const step of steps) {
-    const once = step.match(/Time: (\d+) minutes once\./), weekly = step.match(/Time: (\d+) minutes a week\./);
-    if (once) minutes += Number(once[1]);
-    else if (weekly) minutes += Number(weekly[1]) * 4;
-  }
-  return +(minutes / 60).toFixed(2);
-}
-function chainQuality(chains: string[]) {
-  const distinct = [...new Set(chains)];
-  const count = distinct.length;
-  const occurrences = distinct.map(chain => chains.filter(candidate => candidate === chain).length);
-  const topShare = chains.length ? Math.max(...occurrences) / chains.length : 1;
-  const penalty = 1 - topShare;
-  const effectiveCount = count * (1 - .55 * topShare);
-  const factor = 1 + .12 * Math.log1p(Math.max(0, effectiveCount - 1));
-  const label = count <= 1 ? 'Single-chain' : topShare >= .6 ? 'Concentrated' : count >= 4 ? 'Distributed' : 'Balanced';
-  return { count, topShare, penalty, effectiveCount, factor, label };
-}
+function chainQuality(chains:string[]) { const distinct=[...new Set(chains)],count=distinct.length,shares=distinct.map(c=>chains.filter(x=>x===c).length),topShare=chains.length?Math.max(...shares)/chains.length:1,penalty=1-topShare,effectiveCount=count*(1-.55*topShare),factor=1+.12*Math.log1p(Math.max(0,effectiveCount-1)),label=count<=1?'Single-chain':topShare>=.6?'Concentrated':count>=4?'Distributed':'Balanced';return{count,topShare,penalty,effectiveCount,factor,label}; }
+function costAndHours(p:Protocol,steps:string[]) { const chain=primaryChain(p),perTx=chain==='Ethereum'?11.5:.5;let tx=0,weekly=0,fixed=0,minutes=0;for(const s of steps){const c=s.match(/Cost: ([^.]+)\./)?.[1];if(c){if(c.includes('weekly'))weekly+=perTx;else if(c.includes('only if'))tx+=perTx*.5;else if(c==='$0 while holding')fixed+=0;else tx+=perTx;}const once=s.match(/Time: (\d+) minutes once\./),each=s.match(/Time: (\d+) minutes a week\./);if(once)minutes+=Number(once[1]);else if(each)minutes+=Number(each[1])*4;}return{cost:Math.max(1,+(tx+weekly*4+fixed).toFixed(2)),hours:+(minutes/60).toFixed(2)}; }
 
-export function buildBoard(snapshot: Snapshot): Row[] {
-  const { global, groups, changes } = categoryData(snapshot), watchlist = new Set(snapshot.watchlist);
-  const members = snapshot.protocols.filter(protocol => {
-    if (watchlist.has(protocol.slug)) return true;
-    if (protocol.gecko_id !== null || protocol.symbol !== null) return false;
-    if (excludedCategories.has(protocol.category ?? '') || /\b(wrapped|staked|staking)\b/i.test(protocol.name) || exchangeName.test(protocol.name) || /\s(?:[Vv]\d+(?:\.\d+)?|\d+\.\d+)$/.test(protocol.name)) return false;
-    return true;
+export function buildBoard(snapshot:Snapshot):Row[] {
+  const {global,groups,changes}=categoryData(snapshot), watchlist=new Set(snapshot.watchlist);
+  const members=snapshot.protocols.filter(p=>{if(watchlist.has(p.slug))return true;if(p.gecko_id!==null||p.symbol!==null)return false;if(excludedCategories.has(p.category??'')||/\b(wrapped|staked|staking)\b/i.test(p.name)||exchangeName.test(p.name)||/\s(?:[Vv]\d+(?:\.\d+)?|\d+\.\d+)$/.test(p.name))return false;return true;});
+  const rows=members.map(protocol=>{
+    const age=ageInDays(protocol.listed_at,snapshot.as_of),key=protocol.category??'',category=shrunkMultiple(groups.get(key)??[],global);
+    const peers=snapshot.protocols.filter(p=>(p.category??'')===key&&p.change_7d!==null).map(p=>Math.abs(p.change_7d!));
+    const limit=Math.max(5,3*median(peers)),original=protocol.change_7d,adjusted=original===null?null:clamp(original,-limit,limit),clipped=original!==null&&adjusted!==original;
+    const trend=momentum(adjusted),heat=heatBand(median(changes.get(key)??[])),stable=stability(adjusted),maturity=.75+.5*Math.min(age??365,1460)/1460,chain=chainQuality(protocol.chains);
+    const value=Math.max(1,Math.round(protocol.tvl_usd*category.multiple*trend.factor*maturity*chain.factor*heat.factor)),riskValue=Math.max(1,Math.round(value*stable.factor));
+    const steps=makeFarmPlan(protocol,age),economics=costAndHours(protocol,steps),hourly=value/economics.hours;
+    const provisional=Math.round(clamp((original===null?0:25)+(protocol.listed_at===null?0:20)+Math.min(chain.count,5)*5+30*(1-Math.exp(-category.count/4))-(clipped?5:0)-(stable.band==='Calm'?0:stable.band==='Choppy'?2:stable.band==='Volatile'?5:stable.band==='Turbulent'?8:3)-(chain.label==='Single-chain'?4:chain.label==='Concentrated'?3:0),0,100));
+    return{protocol,age,category,trend,heat,stable,maturity,chain,value,riskValue,clipped,steps,economics,hourly,provisional};
   });
-  const candidates = members.map(protocol => {
-    const age = ageInDays(protocol.listed_at, snapshot.as_of), key = protocol.category ?? '';
-    const category = shrunkMultiple(groups.get(key) ?? [], global);
-    const peerMoves = snapshot.protocols.filter(p => (p.category ?? '') === key && p.change_7d !== null).map(p => Math.abs(p.change_7d!));
-    const limit = Math.max(5, 3 * median(peerMoves)), original = protocol.change_7d;
-    const adjusted = original === null ? null : clamp(original, -limit, limit);
-    const clipped = original !== null && adjusted !== original;
-    const trend = momentum(adjusted), heat = heatBand(median(changes.get(key) ?? [])), stable = stability(adjusted);
-    const maturity = .75 + .5 * Math.min(age ?? 365, 1460) / 1460, chain = chainQuality(protocol.chains);
-    const value = Math.max(1, Math.round(protocol.tvl_usd * category.multiple * trend.factor * maturity * chain.factor * heat.factor));
-    const riskValue = Math.max(1, Math.round(value * stable.factor));
-    const depth = 30 * (1 - Math.exp(-category.count / 4));
-    const chainPenalty = chain.label === 'Single-chain' ? 4 : chain.label === 'Concentrated' ? 3 : 0;
-    const stabilityPenalty = stable.band === 'Calm' ? 0 : stable.band === 'Choppy' ? 2 : stable.band === 'Volatile' ? 5 : stable.band === 'Turbulent' ? 8 : 3;
-    const conviction = Math.round(clamp((original === null ? 0 : 25) + (protocol.listed_at === null ? 0 : 20) + Math.min(chain.count, 5) * 5 + depth - (clipped ? 5 : 0) - stabilityPenalty - chainPenalty, 0, 100));
-    const steps = makeFarmPlan(protocol, age), cost = farmCost(protocol, steps), hours = farmHours(steps);
-    return { protocol, age, category, trend, heat, stable, maturity, chain, value, riskValue, conviction, clipped, steps, cost, hours };
-  });
-  candidates.sort((a, b) => b.value - a.value || (a.protocol.slug < b.protocol.slug ? -1 : a.protocol.slug > b.protocol.slug ? 1 : 0));
-  return candidates.map((item, index) => ({
-    rank: index + 1, slug: item.protocol.slug, name: item.protocol.name, category: item.protocol.category,
-    chains: item.protocol.chains, tvl_usd: item.protocol.tvl_usd, change_7d: item.protocol.change_7d,
-    mcap_usd: item.protocol.mcap_usd, listed_at: item.protocol.listed_at, age_days: item.age,
-    watchlist: watchlist.has(item.protocol.slug), implied_value_usd: item.value, risk_adjusted_value_usd: item.riskValue,
-    score: item.conviction, conviction: item.conviction, momentum_tier: item.trend.tier,
-    comparable_count: item.category.count, farm_cost_usd: item.cost, farm_hours: item.hours,
-    value_per_farmed_usd: +(item.value / item.cost).toFixed(2), value_per_farm_hour_usd: +(item.value / item.hours).toFixed(2),
-    category_heat_band: item.heat.band, stability_band: item.stable.band, stability_factor: item.stable.factor,
-    concentration_label: item.chain.label, winsorized: item.clipped,
-    model: { category_multiple: +item.category.multiple.toFixed(4), momentum_multiplier: +item.trend.factor.toFixed(4), maturity_multiplier: +item.maturity.toFixed(4), breadth_multiplier: +item.chain.factor.toFixed(4), category_heat_multiplier: item.heat.factor, stability_multiplier: item.stable.factor, chain_concentration_penalty: +item.chain.penalty.toFixed(4), effective_chain_count: +item.chain.effectiveCount.toFixed(3) },
-    farm_steps: item.steps
-  }));
-}
-export function buildLiveRows(snapshot: Snapshot) { return snapshot.protocols.filter(p => p.mcap_usd !== null).sort((a, b) => b.mcap_usd! - a.mcap_usd! || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0)).slice(0, 24); }
-export function boardIssue(snapshot: Snapshot, rows: Row[]): string | null {
-  const fail = (message: string) => message;
-  if (rows.length < 100 || rows.length > 4000) return fail(`board row count ${rows.length} is outside 100..4000`);
-  const slugs = new Set(rows.map(row => row.slug));
-  for (const slug of snapshot.watchlist) if (!slugs.has(slug)) return fail(`watchlist slug missing: ${slug}`);
-  for (let index = 0; index < rows.length; index++) {
-    const row = rows[index];
-    if (row.rank !== index + 1) return fail('ranks are not exactly 1..N');
-    if (index && rows[index - 1].implied_value_usd < row.implied_value_usd) return fail('implied values rise as rank ascends');
-    if (!snapshot.protocols.some(p => p.slug === row.slug)) return fail(`unknown protocol slug: ${row.slug}`);
-    if (!Number.isSafeInteger(row.implied_value_usd) || row.implied_value_usd < 1 || row.implied_value_usd > 1e14) return fail(`invalid implied value for ${row.slug}`);
-    if (row.farm_steps.length < 3 || row.farm_steps.length > 12 || row.farm_steps.some(step => typeof step !== 'string' || step.trim().length < 20 || step.trim().length > 600)) return fail(`invalid farm steps for ${row.slug}`);
+  const byCategory=new Map<string,typeof rows>();for(const r of rows){const k=r.protocol.category??'';if(!byCategory.has(k))byCategory.set(k,[]);byCategory.get(k)!.push(r);}
+  for(const group of byCategory.values()){group.sort((a,b)=>b.value-a.value||(a.protocol.slug<b.protocol.slug?-1:1));group.forEach((r,i)=>{(r as any).categoryRank=i+1;(r as any).categoryPercentile=group.length===1?100:Math.round(100*(group.length-1-i)/(group.length-1));});}
+  for(const r of rows){const pct=(r as any).categoryPercentile as number;const riskScore=(r.provisional<=35?2:r.provisional<=60?1:0)+(r.clipped?1:0)+(r.chain.topShare>=.75?1:r.chain.topShare>=.5?0:0)+(r.stable.band==='Turbulent'?2:r.stable.band==='Volatile'?1:0);const risk=riskScore>=4?'Elevated':riskScore>=2?'Guarded':'Measured';const conviction=Math.round(clamp(r.provisional+(pct>=90?4:pct>=70?2:pct<20?-2:0)+(risk==='Elevated'?-7:risk==='Guarded'?-3:1),0,100));(r as any).risk=risk;(r as any).conviction=conviction;(r as any).convictionDelta={base:r.provisional,percentile_adjustment:pct>=90?4:pct>=70?2:pct<20?-2:0,risk_adjustment:risk==='Elevated'?-7:risk==='Guarded'?-3:1,total:conviction};
+    const efficiency=clamp(100*Math.log1p(r.hourly/50000)/Math.log1p(100000000/50000),0,100),farmScore=Math.round(.58*conviction+.42*efficiency);(r as any).farmScore=farmScore;(r as any).farmBand=farmScore>=80?'Prime':farmScore>=65?'Strong':farmScore>=45?'Selective':'Patient';(r as any).riskScore=riskScore;
   }
-  if (rows.every(row => row.implied_value_usd === rows[0].implied_value_usd)) return fail('all implied values are identical');
-  return null;
+  rows.sort((a,b)=>b.value-a.value||(a.protocol.slug<b.protocol.slug?-1:1));
+  return rows.map((r,index)=>({rank:index+1,slug:r.protocol.slug,name:r.protocol.name,category:r.protocol.category,chains:r.protocol.chains,tvl_usd:r.protocol.tvl_usd,change_7d:r.protocol.change_7d,mcap_usd:r.protocol.mcap_usd,listed_at:r.protocol.listed_at,age_days:r.age,watchlist:watchlist.has(r.protocol.slug),implied_value_usd:r.value,risk_adjusted_value_usd:r.riskValue,score:(r as any).conviction,conviction:(r as any).conviction,momentum_tier:r.trend.tier,comparable_count:r.category.count,farm_cost_usd:r.economics.cost,farm_hours:r.economics.hours,value_per_farmed_usd:+(r.value/r.economics.cost).toFixed(2),value_per_farm_hour_usd:+r.hourly.toFixed(2),category_heat_band:r.heat.band,stability_band:r.stable.band,stability_factor:r.stable.factor,concentration_label:r.chain.label,winsorized:r.clipped,category_percentile:(r as any).categoryPercentile,category_rank:(r as any).categoryRank,farm_score:(r as any).farmScore,farm_score_band:(r as any).farmBand,risk_rating:(r as any).risk,risk_inputs:{conviction:(r as any).conviction,winsorized:r.clipped,chain_concentration:+r.chain.topShare.toFixed(4),stability_band:r.stable.band},conviction_inputs:(r as any).convictionDelta,model:{category_multiple:+r.category.multiple.toFixed(4),momentum_multiplier:+r.trend.factor.toFixed(4),maturity_multiplier:+r.maturity.toFixed(4),breadth_multiplier:+r.chain.factor.toFixed(4),category_heat_multiplier:r.heat.factor,stability_multiplier:r.stable.factor,chain_concentration_penalty:+r.chain.penalty.toFixed(4),effective_chain_count:+r.chain.effectiveCount.toFixed(3)},farm_steps:r.steps}));
 }
-export function dataScript(snapshot: Snapshot, rows: Row[]) {
-  const live = buildLiveRows(snapshot), { global, categories } = categoryData(snapshot);
-  const compact = rows.map(row => ({
-    rank: row.rank, slug: row.slug, name: row.name, category: row.category, chains: row.chains,
-    tvl_usd: row.tvl_usd, change_7d: row.change_7d, age_days: row.age_days, listed_at: row.listed_at,
-    watchlist: row.watchlist, implied_value_usd: row.implied_value_usd, risk_adjusted_value_usd: row.risk_adjusted_value_usd,
-    score: row.score, conviction: row.conviction, momentum_tier: row.momentum_tier, comparable_count: row.comparable_count,
-    farm_cost_usd: row.farm_cost_usd, farm_hours: row.farm_hours, value_per_farmed_usd: row.value_per_farmed_usd,
-    value_per_farm_hour_usd: row.value_per_farm_hour_usd, category_heat_band: row.category_heat_band,
-    stability_band: row.stability_band, stability_factor: row.stability_factor, concentration_label: row.concentration_label,
-    winsorized: row.winsorized, ...row.model, farm_steps: row.farm_steps
-  }));
-  const dataset = {
-    as_of: snapshot.as_of, source: snapshot.source, floor_usd: snapshot.floor_usd, model_version: 'token-radar-v4',
-    model_constants: {
-      category_prior_strength: 3, winsor_band_mad_multiple: 3, winsor_minimum_band: 5,
-      momentum_positive_scale: 32, momentum_positive_cap: .55, momentum_negative_scale: 45,
-      momentum_negative_penalty: .28, momentum_floor: .65, maturity_floor: .75, maturity_range: .5,
-      maturity_days: 1460, chain_effective_count_discount: .55, chain_log_weight: .12,
-      stability_bands: { calm_below_abs_change: 10, choppy_below: 25, volatile_below: 50, factors: [1, .94, .84, .70] },
-      heat_bands: { hot: 12, warming: 3, cooling: -3, cold: -12 },
-      heat_factors: { hot: 1.06, warming: 1.03, neutral: 1, cooling: .97, cold: .94 },
-      conviction_weights: { change_7d: 25, listed_at: 20, chains: 25, comparables: 30, winsorized_penalty: 5, stability_penalties: { calm: 0, choppy: 2, volatile: 5, turbulent: 8, unobserved: 3 }, chain_label_penalties: { single_chain: 4, concentrated: 3, balanced: 0, distributed: 0 } }
-    },
-    category_multiples: categories, watchlist_size: snapshot.watchlist.length, board_size: rows.length,
-    early_size: rows.filter(row => !row.watchlist).length, live_size: live.length, rows: compact, live_rows: live
-  };
-  return `window.RADAR = ${JSON.stringify(dataset)};\n`;
-}
+export function buildLiveRows(snapshot:Snapshot){return snapshot.protocols.filter(p=>p.mcap_usd!==null).sort((a,b)=>b.mcap_usd!-a.mcap_usd!||(a.slug<b.slug?-1:1)).slice(0,24);}
+export function boardIssue(snapshot:Snapshot,rows:Row[]):string|null{if(rows.length<100||rows.length>4000)return`board row count ${rows.length} is outside 100..4000`;const slugs=new Set(rows.map(r=>r.slug));for(const s of snapshot.watchlist)if(!slugs.has(s))return`watchlist slug missing: ${s}`;for(let i=0;i<rows.length;i++){const r=rows[i];if(r.rank!==i+1)return'ranks are not exactly 1..N';if(i&&rows[i-1].implied_value_usd<r.implied_value_usd)return'implied values rise as rank ascends';if(!snapshot.protocols.some(p=>p.slug===r.slug))return`unknown protocol slug: ${r.slug}`;if(!Number.isSafeInteger(r.implied_value_usd)||r.implied_value_usd<1||r.implied_value_usd>1e14)return`invalid implied value for ${r.slug}`;if(r.farm_steps.length<3||r.farm_steps.length>12||r.farm_steps.some(s=>typeof s!=='string'||s.trim().length<20||s.trim().length>600))return`invalid farm steps for ${r.slug}`;}if(rows.every(r=>r.implied_value_usd===rows[0].implied_value_usd))return'all implied values are identical';return null;}
+export function dataScript(snapshot:Snapshot,rows:Row[]){const live=buildLiveRows(snapshot),{global,categories}=categoryData(snapshot);const compact=rows.map(r=>({rank:r.rank,slug:r.slug,name:r.name,category:r.category,chains:r.chains,tvl_usd:r.tvl_usd,change_7d:r.change_7d,age_days:r.age_days,listed_at:r.listed_at,watchlist:r.watchlist,implied_value_usd:r.implied_value_usd,risk_adjusted_value_usd:r.risk_adjusted_value_usd,score:r.score,conviction:r.conviction,momentum_tier:r.momentum_tier,comparable_count:r.comparable_count,farm_cost_usd:r.farm_cost_usd,farm_hours:r.farm_hours,value_per_farmed_usd:r.value_per_farmed_usd,value_per_farm_hour_usd:r.value_per_farm_hour_usd,category_heat_band:r.category_heat_band,stability_band:r.stability_band,stability_factor:r.stability_factor,concentration_label:r.concentration_label,winsorized:r.winsorized,category_percentile:r.category_percentile,category_rank:r.category_rank,farm_score:r.farm_score,farm_score_band:r.farm_score_band,risk_rating:r.risk_rating,risk_inputs:r.risk_inputs,conviction_inputs:r.conviction_inputs,...r.model,farm_steps:r.farm_steps}));const dataset={as_of:snapshot.as_of,source:snapshot.source,floor_usd:snapshot.floor_usd,model_version:'token-radar-v5',model_constants:{category_prior_strength:3,winsor_band_median_multiple:3,momentum_positive_scale:32,momentum_positive_cap:.55,momentum_negative_scale:45,momentum_negative_penalty:.28,momentum_floor:.65,maturity_floor:.75,maturity_range:.5,maturity_days:1460,category_percentile_conviction:{top_10:4,top_30:2,bottom_20:-2},risk_conviction:{Measured:1,Guarded:-3,Elevated:-7},farm_score_weights:{conviction:.58,value_per_hour:.42}},global_multiple:+global.toFixed(4),category_multiples:categories,watchlist_size:snapshot.watchlist.length,board_size:rows.length,early_size:rows.filter(r=>!r.watchlist).length,live_size:live.length,rows:compact,live_rows:live};return`window.RADAR = ${JSON.stringify(dataset)};\n`;}
